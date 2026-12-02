@@ -7,7 +7,8 @@ This application deploys entirely through **AWS SAM / CloudFormation** — no Am
 * An AWS account with permissions to create the resources in `template.yaml` (Cognito, S3, DynamoDB, Lambda, API Gateway, CloudFront, IAM).
 * AWS CLI installed and configured with credentials (`aws configure`).
 * AWS SAM CLI installed.
-* Docker installed and running (required by `sam build` to build the PDF→CSV Lambda container image).
+* Python 3.13 on your PATH (`sam build` uses it to package the PDF→CSV Lambda's dependencies).
+* To build the poppler layer: an Amazon Linux 2023 host, or Docker.
 * Node.js and npm installed (to build the React frontend).
 * A Bash terminal.
 
@@ -23,12 +24,13 @@ Defaults: stack name `uottextract`, region `us-west-2`.
 
 The script performs the full deployment:
 
-1. `sam build` — builds the PDF→CSV Lambda container image and the Status API function.
-2. `sam deploy` — creates/updates the CloudFormation stack (all backend resources + hosting bucket + CloudFront). The ECR repository for the image function and the SAM deployment bucket are created and managed automatically (`--resolve-image-repos`, `--resolve-s3`).
-3. `./generate_config.sh` — reads the stack outputs and writes `src/aws-exports.js` (the Amplify client configuration: Cognito, S3, and the Status API endpoint).
-4. `npm ci && npm run build` — builds the React frontend (Vite) into `./build`.
-5. `aws s3 sync build/ …` — publishes the build to the hosting bucket.
-6. `aws cloudfront create-invalidation …` — invalidates the CloudFront cache.
+1. `scripts/build_poppler_layer.sh` (only if `layers/poppler` is missing) — builds the poppler layer.
+2. `sam build` — packages the PDF→CSV Lambda (zip) and the Status API function.
+3. `sam deploy` — creates/updates the CloudFormation stack (all backend resources + poppler layer + hosting bucket + CloudFront). The SAM deployment bucket is created and managed automatically (`--resolve-s3`).
+4. `./generate_config.sh` — reads the stack outputs and writes `src/aws-exports.js` (the Amplify client configuration: Cognito, S3, and the Status API endpoint).
+5. `npm ci && npm run build` — builds the React frontend (Vite) into `./build`.
+6. `aws s3 sync build/ …` — publishes the build to the hosting bucket.
+7. `aws cloudfront create-invalidation …` — invalidates the CloudFront cache.
 
 On completion the script prints the CloudFront URL (`https://<distribution>.cloudfront.net`) where the app is served.
 

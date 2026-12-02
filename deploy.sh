@@ -8,13 +8,17 @@ set -euo pipefail
 STACK_NAME="${1:-uottextract}"
 REGION="${2:-us-west-2}"
 
+if [ ! -x layers/poppler/bin/pdftoppm ]; then
+    echo "==> Building poppler layer"
+    ./scripts/build_poppler_layer.sh
+fi
+
 echo "==> Building and deploying backend stack '${STACK_NAME}' in ${REGION}"
 sam build
 sam deploy \
     --stack-name "${STACK_NAME}" \
     --region "${REGION}" \
     --capabilities CAPABILITY_IAM \
-    --resolve-image-repos \
     --resolve-s3 \
     --no-confirm-changeset \
     --no-fail-on-empty-changeset
