@@ -205,12 +205,30 @@ Resources:
         Enabled: true
 
   # ===================================================================
-  # PDF -> CSV processing Lambda (container image).
+  # PDF -> CSV processing Lambda (zip package + poppler layer).
   # ===================================================================
+  PopplerLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub '${AppName}-poppler'
+      Description: poppler pdftoppm/pdfinfo for pdf2image (Amazon Linux 2023, x86_64)
+      ContentUri: layers/poppler
+      CompatibleRuntimes:
+        - python3.13
+      CompatibleArchitectures:
+        - x86_64
+      RetentionPolicy: Delete
+
   PdfToCsv:
     Type: AWS::Serverless::Function
     Properties:
-      PackageType: Image
+      CodeUri: lambda/
+      Handler: index.handler
+      Runtime: python3.13
+      Architectures:
+        - x86_64
+      Layers:
+        - !Ref PopplerLayer
       MemorySize: 768
       Timeout: 300
       AutoPublishAlias: live
@@ -228,10 +246,7 @@ Resources:
         Variables:
           BUCKET_NAME: !Sub '${AppName}-data-${AWS::AccountId}-${AWS::Region}'
           DYNAMO_TABLE_NAME: !Ref StatusTable
-    Metadata:
-      Dockerfile: Dockerfile
-      DockerContext: .
-      DockerTag: python3.13-v1
+          FONTCONFIG_PATH: /opt/etc/fonts
 
   # Receives S3 events whose invocation failed (and was not handled inside the function).
   PdfToCsvDeadLetterQueue:

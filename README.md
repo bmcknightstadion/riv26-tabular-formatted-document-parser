@@ -5,7 +5,7 @@ The Amazon Textract Tabular Formatted Parser Application is a prototype created 
 * __Frontend__ - ReactJS (React 18) built with Vite, hosted on Amazon S3 + CloudFront.
 * __Auth__ - Amazon Cognito (User Pool + Identity Pool) for user login and authentication, accessed from the frontend via the AWS Amplify library.
 * __Data__ - Uploaded files and generated CSVs in Amazon S3; processing status in Amazon DynamoDB, accessed through a Status REST API (Amazon API Gateway + AWS Lambda) secured by a Cognito authorizer.
-* __Backend__ - A Python 3.13 AWS Lambda function, deployed as a container image, that processes the uploaded file along with the confidence and page settings. It uses Amazon Textract to extract tabular data, stores the resulting CSV in Amazon S3, and updates the processing status in DynamoDB.
+* __Backend__ - A Python 3.13 AWS Lambda function, deployed as a zip package with a poppler layer, that processes the uploaded file along with the confidence and page settings. It uses Amazon Textract to extract tabular data, stores the resulting CSV in Amazon S3, and updates the processing status in DynamoDB.
 * __Infrastructure__ - All resources are defined in a single AWS SAM / CloudFormation template (`template.yaml`) and deployed with `./deploy.sh`. No Amplify CLI is required.
 
 ## High Level Architecture 
