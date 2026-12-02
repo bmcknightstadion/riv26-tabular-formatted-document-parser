@@ -8,84 +8,130 @@ import urllib.parse
 import logging 
 import base64 
 import os 
-import glob
+import io
+import shutil
+import tempfile
+from botocore.config import Config
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 DYNAMOTABLE= os.getenv('DYNAMO_TABLE_NAME')
 
+BOTO_CONFIG = Config(retries={'max_attempts': 5, 'mode': 'adaptive'})
+# Textract analyze_document rejects inline documents larger than 10 MB.
+TEXTRACT_MAX_BYTES = 10 * 1024 * 1024
+# Stop starting new work when this little time is left, so the status can still be written.
+MIN_REMAINING_MS = 20000
+
+
+class UserError(Exception):
+    """Failure with a message that is safe to show to the user."""
+
+
+def check_time(context):
+    if context is not None and context.get_remaining_time_in_millis() < MIN_REMAINING_MS:
+        raise UserError('Processing timed out. Try fewer pages or a smaller file')
+
+
+def safe_segment(value, name):
+    """Reject values that could escape their S3 prefix."""
+    if (not isinstance(value, str) or not value or value in ('.', '..')
+            or '/' in value or '\\' in value or '\x00' in value):
+        raise UserError(f'Invalid {name}')
+    return value
+
+def parse_page_spec(pages, total):
+    """Return a list of 0-based page indexes. Raises UserError on bad input."""
+    if not pages or pages[0] == '':
+        return list(range(total))
+    result = []
+    for spec in pages:
+        try:
+            if '-' in spec:
+                start, end = (int(x) for x in spec.split('-'))
+            else:
+                start = end = int(spec)
+        except (ValueError, TypeError):
+            raise UserError('Invalid page selection')
+        if start < 1 or end < start or end > total:
+            raise UserError('Page out of range')
+        result.extend(range(start - 1, end))
+    return result
+
 def get_pages(pdf_path, pages, output_path):
     logger.info(f'Getting Pages {pages}')
-    logger.info(f'{pdf_path} to {output_path}')
     pdf_reader = PdfReader(pdf_path)
+    if pdf_reader.is_encrypted:
+        raise UserError('PDF is password protected')
     pdf_writer = PdfWriter()
-    if not pages or pages[0] == '': 
-        # if user has not specified page numbers, extract from all pages
-        for page in range(len(pdf_reader.pages)):
-            write_page(pdf_reader, pdf_writer, page)
-    else: 
-        # otherwise process the page numbers 
-        for page in pages: 
-            if (page.find("-") != -1):
-                # format of page_start - page_end
-                pgs = page.split('-')
-                logger.info(pgs)
-                for pg in range(int(pgs[0]),int(pgs[1])+1):
-                    write_page(pdf_reader, pdf_writer, int(pg)-1)
-            else: 
-                write_page(pdf_reader, pdf_writer, int(page)-1)
+    for page in parse_page_spec(pages, len(pdf_reader.pages)):
+        write_page(pdf_reader, pdf_writer, page)
     with open(output_path, 'wb') as out: 
         pdf_writer.write(out)
 
 def write_page(reader, writer, page):
-    pg = reader.pages[page]
-    writer.add_page(pg)
+    writer.add_page(reader.pages[page])
     logger.info(f'Appending Page#{page}')
 
-def convert_to_imgs(pdf_path):
+def convert_to_imgs(pdf_path, folder_path):
     logger.info("Converting PDF to Images")
     with open(pdf_path, 'rb') as f: 
         content = f.read()
-    logger.info(content[:1500])
-    folder_path = '/tmp/'
     file_names = pdf2image.convert_from_bytes(content, dpi=500, output_folder=folder_path, fmt='JPEG', paths_only=True)
-    logger.info(f'PDFs are {glob.glob(folder_path+"*.pdf")}')
-    logger.info(f'Images are {file_names}')
+    logger.info(f'Created {len(file_names)} images')
     return file_names 
 
-def textract_img(path_arr):
-    textract = boto3.client('textract')
+def shrink_image(data):
+    """Re-encode an image until it fits in Textract's inline size limit."""
+    from PIL import Image
+    img = Image.open(io.BytesIO(data)).convert('RGB')
+    scale = 1.0
+    for _ in range(6):
+        scale *= 0.75
+        resized = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
+        buf = io.BytesIO()
+        resized.save(buf, format='JPEG', quality=85)
+        if buf.tell() <= TEXTRACT_MAX_BYTES:
+            return buf.getvalue()
+    raise UserError('Image is too large to process')
+
+def textract_img(path_arr, context=None):
+    textract = boto3.client('textract', config=BOTO_CONFIG)
     result = []
-    for path in path_arr: 
-        img_file = open(path, "rb")
-        logger.info(f'Reading File in Path {path}')
-        data = img_file.read()
-        response = textract.analyze_document(
-            Document={
-                'Bytes': data
-            },
-            FeatureTypes=["TABLES"]
-        )
+    for number, path in enumerate(path_arr, start=1):
+        check_time(context)
+        logger.info(f'Reading page {number} of {len(path_arr)}')
+        with open(path, "rb") as img_file:
+            data = img_file.read()
+        if len(data) > TEXTRACT_MAX_BYTES:
+            data = shrink_image(data)
+        try:
+            response = textract.analyze_document(
+                Document={'Bytes': data},
+                FeatureTypes=["TABLES"]
+            )
+        except botocore.exceptions.ClientError as e:
+            code = e.response.get('Error', {}).get('Code', '')
+            if code in ('UnsupportedDocumentException', 'BadDocumentException', 'InvalidParameterException'):
+                raise UserError(f'Page {number} is not a readable document')
+            raise
         result.append(response)
     logger.info("Finished Textract")
     return result 
 
 def insert_into_s3(obj, bucket, objname): 
-    s3_client = boto3.client('s3')
+    s3_client = boto3.client('s3', config=BOTO_CONFIG)
     s3_client.put_object(Body=obj, Bucket=bucket, Key=objname)
     logger.info(f'Inserted {objname} to S3 bucket {bucket}')
 
 def get_s3_object(bucket, key, filename):
-    s3_client = boto3.client('s3')
-    try:    
-        with open(filename, 'wb') as f:
-            s3_client.download_fileobj(bucket, key, f)
-    except botocore.exceptions.ClientError as e: 
-        raise e 
+    s3_client = boto3.client('s3', config=BOTO_CONFIG)
+    with open(filename, 'wb') as f:
+        s3_client.download_fileobj(bucket, key, f)
 
 def get_json_s3(bucket, key):
-    s3 = boto3.resource('s3')
+    s3 = boto3.resource('s3', config=BOTO_CONFIG)
     content_object = s3.Object(bucket, key)
     file_content = content_object.get()['Body'].read().decode('utf-8')
     return json.loads(file_content)
@@ -135,7 +181,6 @@ def get_table_csv_results(response, confidence):
 
     for block_list in blocks:
         # print(type(block_list))
-        print(f'block list length is {len(block_list)}')
         for block in block_list:
             # print(type(block))
             # print(f'Block is {block}')
@@ -144,7 +189,7 @@ def get_table_csv_results(response, confidence):
                 table_blocks.append(block)
 
     if len(table_blocks) <= 0:
-        return "<b> NO TABLE FOUND </b>"
+        raise UserError('No tables found in the document')
 
     csv = ''
     for index, table in enumerate(table_blocks):
@@ -178,73 +223,92 @@ def find_nth(haystack, needle, n):
         n -= 1
     return start
 
-def handler(event, context):
-    logger.info(event)
-    # get the bucket info 
+def set_status(table, key, status, message=None):
+    """Write the processing status. Raises if the write fails so the invocation is retried."""
+    names = {'#status': 'status'}
+    values = {':status': status}
+    expr = 'set #status = :status'
+    if message:
+        names['#err'] = 'errorMessage'
+        values[':err'] = message
+        expr += ', #err = :err'
+    try:
+        table.update_item(Key={'id': key}, UpdateExpression=expr,
+                          ExpressionAttributeNames=names, ExpressionAttributeValues=values)
+    except Exception:
+        logger.exception(f'Could not write status {status} for {key}')
+        raise
+
+def client_error_message(e):
+    code = e.response.get('Error', {}).get('Code', '')
+    if code in ('ProvisionedThroughputExceededException', 'ThrottlingException', 'LimitExceededException'):
+        return 'Service is busy. Please try again shortly'
+    if code in ('NoSuchKey', '404', 'NotFound'):
+        return 'Uploaded file was not found'
+    return 'AWS service error'
+
+def process(event, context, workdir, state):
     bucket = event['Records'][0]['s3']['bucket']['name']
-    #get the file/key name
     json_key = urllib.parse.unquote_plus(event['Records'][0]['s3']['object']['key'], encoding='utf-8')
+    logger.info(f'Bucket is {bucket}, key for JSON is {json_key}')
     # Get the amplify user from the prefix 
     amplify_user = json_key[find_nth(json_key,"/",1)+1:find_nth(json_key,"/",2)]
-    json_content = get_json_s3(bucket, json_key)
-    logger.info(f'Bucket is {bucket}')
-    logger.info(f'Key for JSON is {json_key}')
-    logger.info(f'Amplify User is: {amplify_user}')
-    logger.info(f'Json Content is {json_content}')
-    # Get contents of JSON 
-    key = json_content["key"]
-    logger.info(f'Key for file is {key}')
-    output_path = '/tmp/s3_' + key
-    file_path = '/tmp/' + key
-    dynamodb = boto3.resource('dynamodb')
-    table = dynamodb.Table(DYNAMOTABLE)
-    try: 
-        # Get and download the s3 object 
-        get_s3_object(bucket, "protected/"+amplify_user+"/"+key, file_path)
-        # Check if file is PDF or Image type (JPEG, JPG, or PNG)
-        if(json_content["file_type"] == 'pdf'):
-            # Get the pages specified into a new file object 
-            get_pages(file_path, json_content["pages"], output_path)
-            # Convert the PDF to images 
-            img_arr = convert_to_imgs(output_path)
-        elif(json_content["file_type"] == 'jpeg' or json_content["file_type"] == 'jpg' or json_content["file_type"] == 'png'):
-            img_arr = [file_path]
-        response = textract_img(img_arr)
-        table_csv = get_table_csv_results(response, int(json_content["confidence"]))
-        logger.info(table_csv)
-        output_key = 'protected/'+ amplify_user + '/csv/' + json_content["keyName"] + '.csv'
-        insert_into_s3(table_csv, bucket, output_key)
-        table.update_item(
-            Key={'id': key},
-            UpdateExpression='set #status = :status',
-            ExpressionAttributeNames={'#status': 'status'},
-            ExpressionAttributeValues={':status': 'Success'}
-        )
-        return {'result' : "Success", 'Output' : output_key} 
-    except IndexError: 
-        logger.info("Index Error")
-        table.update_item(
-            Key={'id': key},
-            UpdateExpression='set #status = :status, #err = :err',
-            ExpressionAttributeNames={'#status': 'status', '#err': 'errorMessage'},
-            ExpressionAttributeValues={':status': 'Error', ':err': 'Page out of range'}
-        )
+    try:
+        json_content = get_json_s3(bucket, json_key)
+        key = json_content["key"]
+    except (ValueError, KeyError, TypeError):
+        # Not a file_info document, so there is nothing to report to and retrying will not help.
+        logger.warning(f'Ignoring {json_key}: not a valid file_info JSON')
+        return {'result': 'Ignored'}
+    state['key'] = key
+    safe_segment(key, 'file name')
+    safe_segment(amplify_user, 'user')
+    key_name = safe_segment(json_content["keyName"], 'output name')
+    file_type = json_content["file_type"]
+    logger.info(f'Key for file is {key}, user {amplify_user}, type {file_type}')
+    file_path = os.path.join(workdir, 'input')
+    output_path = os.path.join(workdir, 'selected.pdf')
+
+    get_s3_object(bucket, "protected/"+amplify_user+"/"+key, file_path)
+    if file_type == 'pdf':
+        get_pages(file_path, json_content["pages"], output_path)
+        img_arr = convert_to_imgs(output_path, workdir)
+    elif file_type in ('jpeg', 'jpg', 'png'):
+        img_arr = [file_path]
+    else:
+        raise UserError('Unsupported file type')
+    response = textract_img(img_arr, context)
+    table_csv = get_table_csv_results(response, int(json_content["confidence"]))
+    output_key = 'protected/'+ amplify_user + '/csv/' + key_name + '.csv'
+    insert_into_s3(table_csv, bucket, output_key)
+    return {'result': 'Success', 'Output': output_key}
+
+def handler(event, context):
+    table = boto3.resource('dynamodb', config=BOTO_CONFIG).Table(DYNAMOTABLE)
+    state = {}
+    workdir = tempfile.mkdtemp(prefix='job_', dir='/tmp')
+    try:
+        result = process(event, context, workdir, state)
+        if result['result'] == 'Success':
+            set_status(table, state['key'], 'Success')
+        return result
+    except Exception as e:
+        key = state.get('key')
+        if key is None:
+            # Failed before we knew which status item to update. Re-raise so the failure is
+            # visible in Lambda metrics and reaches the dead-letter queue.
+            logger.exception('Failed before the file key was known')
+            raise
+        logger.exception(f'Processing failed for {key}')
+        if isinstance(e, UserError):
+            message = str(e)
+        elif isinstance(e, botocore.exceptions.ClientError):
+            message = client_error_message(e)
+        elif isinstance(e, botocore.exceptions.ParamValidationError):
+            message = 'AWS request was invalid'
+        else:
+            message = 'Could not convert data'
+        set_status(table, key, 'Error', message)
         return {'result': 'Error'}
-    except (botocore.exceptions.ClientError, botocore.exceptions.ParamValidationError):
-        logger.info("Botocore error")
-        table.update_item(
-            Key={'id': key},
-            UpdateExpression='set #status = :status, #err = :err',
-            ExpressionAttributeNames={'#status': 'status', '#err': 'errorMessage'},
-            ExpressionAttributeValues={':status': 'Error', ':err': 'AWS Botocore Error'}
-        )
-        return {'result': 'Error'}
-    except Exception as e: 
-        logger.error(e)
-        table.update_item(
-            Key={'id': key},
-            UpdateExpression='set #status = :status, #err = :err',
-            ExpressionAttributeNames={'#status': 'status', '#err': 'errorMessage'},
-            ExpressionAttributeValues={':status': 'Error', ':err': 'Could not convert data'}
-        )
-        return {'result': 'Error'}
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)

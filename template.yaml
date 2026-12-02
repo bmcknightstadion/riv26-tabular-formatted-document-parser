@@ -214,6 +214,9 @@ Resources:
       MemorySize: 768
       Timeout: 300
       AutoPublishAlias: live
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt PdfToCsvDeadLetterQueue.Arn
       Policies:
         - arn:aws:iam::aws:policy/AWSXrayWriteOnlyAccess
         - TextractPolicy: {}
@@ -229,6 +232,12 @@ Resources:
       Dockerfile: Dockerfile
       DockerContext: .
       DockerTag: python3.13-v1
+
+  # Receives S3 events whose invocation failed (and was not handled inside the function).
+  PdfToCsvDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
 
   PdfToCsvS3InvokePermission:
     Type: AWS::Lambda::Permission
